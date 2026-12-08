@@ -1,4 +1,7 @@
-use super::client::{exec_shell as exec_shell_client, run_wslc, run_wslc_allow_failure, run_wslc_remote_aware};
+use super::client::{
+    exec_shell as exec_shell_client, restore_shares_for_exec, run_wslc, run_wslc_allow_failure,
+    run_wslc_remote_aware,
+};
 use super::types::*;
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -56,7 +59,14 @@ pub async fn start_container(id: &str) -> Result<String> {
     run_wslc_remote_aware(&["start", id]).await
 }
 
-pub fn exec_shell(id: &str) -> Result<()> {
+/// Bring back the wslc-remote NFS shares a running container uses before an
+/// exec (see `client::restore_shares_for_exec`).
+pub async fn prepare_exec_shell(id: &str) -> Result<()> {
+    restore_shares_for_exec(id).await
+}
+
+/// Open an interactive shell in the container; returns its exit code.
+pub fn exec_shell(id: &str) -> Result<Option<i32>> {
     exec_shell_client(id)
 }
 

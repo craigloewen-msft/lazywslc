@@ -270,7 +270,7 @@ async fn handle_normal_key(
         }
         KeyCode::Char('E') => {
             if app.active_section == ResourceSection::Containers {
-                exec_shell_for_selected(app, bg_tx);
+                exec_shell_for_selected(app, bg_tx).await;
             }
         }
         KeyCode::Char('S') => {
@@ -504,7 +504,7 @@ async fn execute_action_hotkey(app: &mut App, hotkey: char, bg_tx: &mpsc::Unboun
             }
         }
         'E' => {
-            exec_shell_for_selected(app, bg_tx);
+            exec_shell_for_selected(app, bg_tx).await;
         }
         'S' => {
             if let Some(c) = app.selected_container() {
@@ -580,7 +580,7 @@ async fn execute_action_hotkey(app: &mut App, hotkey: char, bg_tx: &mpsc::Unboun
     }
 }
 
-fn exec_shell_for_selected(app: &mut App, bg_tx: &mpsc::UnboundedSender<BgMessage>) {
+async fn exec_shell_for_selected(app: &mut App, bg_tx: &mpsc::UnboundedSender<BgMessage>) {
     let Some(container) = app.selected_container() else {
         return;
     };
@@ -592,6 +592,14 @@ fn exec_shell_for_selected(app: &mut App, bg_tx: &mpsc::UnboundedSender<BgMessag
 
     let id = container.id.clone();
 
+    // With wslc-remote, bring the container's NFS shares back first: after
+    // `wsl --shutdown` the container keeps running while their servers are
+    // gone, and the shell would hang on them.
+    if let Err(e) = wslc::commands::prepare_exec_shell(&id).await {
+        app.set_flash(format!("Exec shell error: {}", e));
+        return;
+    }
+
     let result = run_interactive_shell(&id);
 
     // Leaving/entering the alternate screen changes the physical terminal
@@ -599,7 +607,7 @@ fn exec_shell_for_selected(app: &mut App, bg_tx: &mpsc::UnboundedSender<BgMessag
     app.force_full_redraw = true;
 
     match result {
-        Ok(_) => app.set_flash("Shell session ended".into()),
+        Ok(code) => app.set_flash(shell_ended_message(code)),
         Err(e) => app.set_flash(format!("Exec shell error: {}", e)),
     }
 
@@ -607,7 +615,17 @@ fn exec_shell_for_selected(app: &mut App, bg_tx: &mpsc::UnboundedSender<BgMessag
     spawn_refresh(bg_tx.clone());
 }
 
-fn run_interactive_shell(id: &str) -> Result<()> {
+/// The flash shown when an exec shell ends. As in lazydocker, the shell's exit
+/// code is not an error (it is the status of the last command typed in it, e.g.
+/// 130 after `exit` following Ctrl+C), but a non-zero one is shown.
+fn shell_ended_message(code: Option<i32>) -> String {
+    match code {
+        Some(code) if code != 0 => format!("Shell session ended (exit code {code})"),
+        _ => "Shell session ended".into(),
+    }
+}
+
+fn run_interactive_shell(id: &str) -> Result<Option<i32>> {
     disable_raw_mode()?;
 
     let mut stdout = io::stdout();
@@ -629,9 +647,22 @@ fn run_interactive_shell(id: &str) -> Result<()> {
     match (command_result, resume_result) {
         (Err(err), _) => Err(err),
         (Ok(_), Err(err)) => Err(err),
-        (Ok(_), Ok(_)) => Ok(()),
+        (Ok(code), Ok(_)) => Ok(code),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::shell_ended_message;
+
+    #[test]
+    fn shell_exit_codes_are_not_errors() {
+        assert_eq!(shell_ended_message(Some(0)), "Shell session ended");
+        assert_eq!(shell_ended_message(None), "Shell session ended");
+        assert_eq!(shell_ended_message(Some(130)), "Shell session ended (exit code 130)");
+    }
+}
+
 async fn handle_pull_input_key(app: &mut App, code: KeyCode, bg_tx: &mpsc::UnboundedSender<BgMessage>) {
     match code {
         KeyCode::Esc => {

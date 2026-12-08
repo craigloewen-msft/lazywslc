@@ -107,7 +107,26 @@ pub async fn run_wslc_remote_aware(args: &[&str]) -> Result<String> {
     if !wslc_remote_available().await? {
         return run_wslc(args).await;
     }
+    run_via_wslc_remote(args).await
+}
 
+/// Before an interactive exec, bring back the NFS shares the container uses.
+///
+/// `wsl --shutdown` stops the WSL distro, and with it wslc-remote's NFS
+/// servers, but not the WSLC runtime VM: the container keeps running on mounts
+/// whose server is gone, and a shell started in it hangs on them. wslc-remote's
+/// `start` brings a running container's shares back (and is a no-op for the
+/// container itself), so the native exec that follows works. Without
+/// wslc-remote there is nothing to restore.
+pub async fn restore_shares_for_exec(id: &str) -> Result<()> {
+    if !wslc_remote_available().await? {
+        return Ok(());
+    }
+    run_via_wslc_remote(&["start", id]).await.map(|_| ())
+}
+
+/// Run `wslc <args>` through the wslc-remote wrapper in WSL.
+async fn run_via_wslc_remote(args: &[&str]) -> Result<String> {
     let mut cmd = new_wsl_command();
     // `wsl.exe` launched through Windows CreateProcess does not reliably pass
     // the arguments after the `bash -lc` command string through as Bash's
@@ -153,11 +172,15 @@ pub async fn run_wslc_remote_aware(args: &[&str]) -> Result<String> {
     Ok(strip_copyright_header(&stdout))
 }
 
-/// Open an interactive shell in a running container.
+/// Open an interactive shell in a running container, and return its exit code
+/// (None if it was ended by a signal).
 ///
 /// This mirrors lazydocker's exec-shell behavior: ask /etc/passwd for the
-/// current user's configured shell, using /bin/sh only as the bootstrap.
-pub fn exec_shell(id: &str) -> Result<()> {
+/// current user's configured shell, using /bin/sh only as the bootstrap. As in
+/// lazydocker, a non-zero exit code is not an error: it is the status of the
+/// last command typed in the shell (e.g. 130 after `exit` following Ctrl+C).
+/// Only failing to start wslc.exe is.
+pub fn exec_shell(id: &str) -> Result<Option<i32>> {
     let status = std::process::Command::new(WSLC)
         .args([
             "exec",
@@ -174,11 +197,7 @@ pub fn exec_shell(id: &str) -> Result<()> {
         .status()
         .with_context(|| format!("Failed to spawn wslc.exe exec for container {id}"))?;
 
-    if !status.success() {
-        anyhow::bail!("wslc exec shell exited with status {status}");
-    }
-
-    Ok(())
+    Ok(status.code())
 }
 
 fn new_command(args: &[&str]) -> tokio::process::Command {
