@@ -44,6 +44,8 @@ Environment variables:
 
 If the wrapper is not available, LazyWSLc falls back to native `wslc.exe start`. If the wrapper is detected but recovery fails, LazyWSLc surfaces that error instead of bypassing recovery.
 
+LazyWSLc looks for the wrapper the first time it needs it and remembers the answer for the session. Operations that go through it run in the background, with their progress in the status line, so the UI keeps responding while shares are restored.
+
 Running containers also expose **Exec Shell** through the action menu (or the `E` hotkey), following lazydocker's terminal handoff model. With wslc-remote, LazyWSLc first asks the wrapper to bring the container's NFS shares back: `wsl --shutdown` stops the WSL distro and their servers with it, but not the WSLC runtime, so the container keeps running on mounts whose server is gone and a shell would hang on them. As in lazydocker, the shell's exit code is not an error (for example 130 after `exit` following Ctrl+C); a non-zero one is shown when the session ends.
 
 ## Support 

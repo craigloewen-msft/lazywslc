@@ -38,6 +38,17 @@ enum BgMessage {
     LogsLoaded {
         text: String,
     },
+    /// An action run in the background (see `spawn_action`) finished: the
+    /// message to flash, or the error.
+    ActionDone {
+        result: Result<String, String>,
+    },
+    /// The container's wslc-remote shares are back (or there were none to
+    /// bring back): its exec shell can open.
+    ExecReady {
+        id: String,
+        result: Result<(), String>,
+    },
 }
 
 #[tokio::main]
@@ -81,7 +92,7 @@ async fn run_app(
     loop {
         // Drain background results (non-blocking)
         while let Ok(msg) = bg_rx.try_recv() {
-            handle_bg_message(app, msg);
+            handle_bg_message(app, msg, &bg_tx);
         }
 
         // The interactive exec shell temporarily owns the terminal outside
@@ -253,24 +264,14 @@ async fn handle_normal_key(
                 if let Some(c) = app.selected_container() {
                     if !c.is_running() {
                         let id = c.id.clone();
-                        app.loading = true;
-                        match wslc::commands::start_container(&id).await {
-                            Ok(_) => {
-                                app.set_flash("Container started".into());
-                                spawn_refresh(bg_tx.clone());
-                            }
-                            Err(e) => {
-                                app.set_flash(format!("Error: {}", e));
-                                app.loading = false;
-                            }
-                        }
+                        start_container_in_background(app, bg_tx, id);
                     }
                 }
             }
         }
         KeyCode::Char('E') => {
             if app.active_section == ResourceSection::Containers {
-                exec_shell_for_selected(app, bg_tx).await;
+                exec_shell_for_selected(app, bg_tx);
             }
         }
         KeyCode::Char('S') => {
@@ -405,6 +406,16 @@ async fn handle_confirm_key(app: &mut App, code: KeyCode, bg_tx: &mpsc::Unbounde
         KeyCode::Char('y') | KeyCode::Char('Y') => {
             if let Some(action) = app.confirm_action.take() {
                 app.loading = true;
+                // Through wslc-remote, removing a volume also tears its NFS
+                // share down, which takes longer: don't block the UI for it.
+                if let ConfirmAction::RemoveVolume(name) = action {
+                    app.set_progress(format!("Removing volume '{}'...", name));
+                    spawn_action(bg_tx.clone(), async move {
+                        wslc::commands::remove_volume(&name).await.map(|_| "Volume removed".to_string())
+                    });
+                    app.input_mode = InputMode::Normal;
+                    return;
+                }
                 let result = match action {
                     ConfirmAction::RemoveContainer(id) => {
                         wslc::commands::remove_container(&id).await.map(|_| "Container removed".to_string())
@@ -412,9 +423,7 @@ async fn handle_confirm_key(app: &mut App, code: KeyCode, bg_tx: &mpsc::Unbounde
                     ConfirmAction::RemoveImage(id) => {
                         wslc::commands::remove_image(&id).await.map(|_| "Image removed".to_string())
                     }
-                    ConfirmAction::RemoveVolume(name) => {
-                        wslc::commands::remove_volume(&name).await.map(|_| "Volume removed".to_string())
-                    }
+                    ConfirmAction::RemoveVolume(_) => unreachable!("handled above"),
                     ConfirmAction::PruneContainers => {
                         let stopped_ids: Vec<String> = app.containers
                             .iter()
@@ -490,21 +499,11 @@ async fn execute_action_hotkey(app: &mut App, hotkey: char, bg_tx: &mpsc::Unboun
         's' => {
             if let Some(c) = app.selected_container() {
                 let id = c.id.clone();
-                app.loading = true;
-                match wslc::commands::start_container(&id).await {
-                    Ok(_) => {
-                        app.set_flash("Container started".into());
-                        spawn_refresh(bg_tx.clone());
-                    }
-                    Err(e) => {
-                        app.set_flash(format!("Error: {}", e));
-                        app.loading = false;
-                    }
-                }
+                start_container_in_background(app, bg_tx, id);
             }
         }
         'E' => {
-            exec_shell_for_selected(app, bg_tx).await;
+            exec_shell_for_selected(app, bg_tx);
         }
         'S' => {
             if let Some(c) = app.selected_container() {
@@ -580,7 +579,21 @@ async fn execute_action_hotkey(app: &mut App, hotkey: char, bg_tx: &mpsc::Unboun
     }
 }
 
-async fn exec_shell_for_selected(app: &mut App, bg_tx: &mpsc::UnboundedSender<BgMessage>) {
+/// Start a container in the background: through wslc-remote this can mean
+/// restoring its NFS shares first, which may take a while.
+fn start_container_in_background(app: &mut App, bg_tx: &mpsc::UnboundedSender<BgMessage>, id: String) {
+    app.loading = true;
+    app.set_progress("Starting container...".into());
+    spawn_action(bg_tx.clone(), async move {
+        wslc::commands::start_container(&id).await.map(|_| "Container started".to_string())
+    });
+}
+
+/// Open an exec shell in the selected container. With wslc-remote, its NFS
+/// shares are brought back first, in the background: after `wsl --shutdown`
+/// the container keeps running while their servers are gone, and the shell
+/// would hang on them. The shell itself opens once that's done (ExecReady).
+fn exec_shell_for_selected(app: &mut App, bg_tx: &mpsc::UnboundedSender<BgMessage>) {
     let Some(container) = app.selected_container() else {
         return;
     };
@@ -589,18 +602,23 @@ async fn exec_shell_for_selected(app: &mut App, bg_tx: &mpsc::UnboundedSender<Bg
         app.set_flash("Container is not running".into());
         return;
     }
-
-    let id = container.id.clone();
-
-    // With wslc-remote, bring the container's NFS shares back first: after
-    // `wsl --shutdown` the container keeps running while their servers are
-    // gone, and the shell would hang on them.
-    if let Err(e) = wslc::commands::prepare_exec_shell(&id).await {
-        app.set_flash(format!("Exec shell error: {}", e));
-        return;
+    if app.exec_pending {
+        return; // already opening one
     }
 
-    let result = run_interactive_shell(&id);
+    let id = container.id.clone();
+    app.exec_pending = true;
+    app.set_progress("Opening shell...".into());
+    let tx = bg_tx.clone();
+    tokio::spawn(async move {
+        let result = wslc::commands::prepare_exec_shell(&id).await.map_err(|e| e.to_string());
+        let _ = tx.send(BgMessage::ExecReady { id, result });
+    });
+}
+
+/// Run the exec shell prepared by `exec_shell_for_selected`.
+fn open_exec_shell(app: &mut App, bg_tx: &mpsc::UnboundedSender<BgMessage>, id: &str) {
+    let result = run_interactive_shell(id);
 
     // Leaving/entering the alternate screen changes the physical terminal
     // without updating Ratatui's cached previous buffer.
@@ -653,13 +671,37 @@ fn run_interactive_shell(id: &str) -> Result<Option<i32>> {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_ended_message;
+    use super::*;
 
     #[test]
     fn shell_exit_codes_are_not_errors() {
         assert_eq!(shell_ended_message(Some(0)), "Shell session ended");
         assert_eq!(shell_ended_message(None), "Shell session ended");
         assert_eq!(shell_ended_message(Some(130)), "Shell session ended (exit code 130)");
+    }
+
+    #[test]
+    fn failed_background_action_is_reported_and_stops_loading() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new();
+        app.loading = true;
+        handle_bg_message(&mut app, BgMessage::ActionDone { result: Err("boom".into()) }, &tx);
+        assert_eq!(app.flash_message.as_deref(), Some("Error: boom"));
+        assert!(!app.loading);
+    }
+
+    #[test]
+    fn failed_exec_preparation_is_reported_and_can_be_retried() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new();
+        app.exec_pending = true;
+        handle_bg_message(
+            &mut app,
+            BgMessage::ExecReady { id: "c1".into(), result: Err("timed out".into()) },
+            &tx,
+        );
+        assert_eq!(app.flash_message.as_deref(), Some("Exec shell error: timed out"));
+        assert!(!app.exec_pending);
     }
 }
 
@@ -866,6 +908,18 @@ fn spawn_refresh(tx: mpsc::UnboundedSender<BgMessage>) {
     });
 }
 
+/// Run an action in the background, so a slow one doesn't freeze the UI; its
+/// result comes back as `BgMessage::ActionDone`.
+fn spawn_action<F>(tx: mpsc::UnboundedSender<BgMessage>, action: F)
+where
+    F: std::future::Future<Output = Result<String>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let result = action.await.map_err(|e| e.to_string());
+        let _ = tx.send(BgMessage::ActionDone { result });
+    });
+}
+
 fn spawn_stats(tx: mpsc::UnboundedSender<BgMessage>, container_id: String) {
     tokio::spawn(async move {
         let text = wslc::commands::container_stats(&container_id)
@@ -888,8 +942,25 @@ fn spawn_logs(tx: mpsc::UnboundedSender<BgMessage>, container_id: String) {
 // Background message handler
 // ---------------------------------------------------------------------------
 
-fn handle_bg_message(app: &mut App, msg: BgMessage) {
+fn handle_bg_message(app: &mut App, msg: BgMessage, bg_tx: &mpsc::UnboundedSender<BgMessage>) {
     match msg {
+        BgMessage::ActionDone { result } => match result {
+            Ok(msg) => {
+                app.set_flash(msg);
+                spawn_refresh(bg_tx.clone());
+            }
+            Err(e) => {
+                app.set_flash(format!("Error: {}", e));
+                app.loading = false;
+            }
+        },
+        BgMessage::ExecReady { id, result } => {
+            app.exec_pending = false;
+            match result {
+                Ok(()) => open_exec_shell(app, bg_tx, &id),
+                Err(e) => app.set_flash(format!("Exec shell error: {}", e)),
+            }
+        }
         BgMessage::DataRefreshed { containers, images, volumes, errors } => {
             if let Some(containers) = containers {
                 app.containers = containers;

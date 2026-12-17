@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use std::{env, process::Stdio};
 use tokio::io::AsyncReadExt;
+use tokio::sync::OnceCell;
 use tokio::time::{timeout, Duration};
 
 const WSLC: &str = "wslc.exe";
@@ -48,6 +49,11 @@ fn remote_distro_configured() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether wslc-remote was found in WSL, once a probe has given an answer. It
+/// isn't installed or removed while LazyWSLc runs, so the answer is kept for
+/// the session: only the first start/exec/volume remove pays for the probe.
+static WSLC_REMOTE_FOUND: OnceCell<bool> = OnceCell::const_new();
+
 /// Detect wslc-remote in the selected/default WSL distro.
 ///
 /// Bare `wslc` is intentional: Microsoft's native binary is `wslc.exe`, while
@@ -58,7 +64,9 @@ fn remote_distro_configured() -> bool {
 ///
 /// In auto-detect mode, a timeout is not evidence that wslc-remote is absent.
 /// Falling back to native `wslc.exe` after a probe timeout could bypass NFS
-/// recovery/teardown, so timeout and spawn errors are propagated instead.
+/// recovery/teardown, so timeout and spawn errors are propagated instead, and
+/// not kept: the next operation probes again. Callers that probe at the same
+/// time share one probe.
 async fn wslc_remote_available() -> Result<bool> {
     if wslc_remote_disabled() {
         return Ok(false);
@@ -68,6 +76,11 @@ async fn wslc_remote_available() -> Result<bool> {
         return Ok(true);
     }
 
+    WSLC_REMOTE_FOUND.get_or_try_init(probe_wslc_remote).await.copied()
+}
+
+/// Run the probe for wslc-remote (see `wslc_remote_available`).
+async fn probe_wslc_remote() -> Result<bool> {
     let mut cmd = new_wsl_command();
     cmd.args([
         "--",
@@ -77,7 +90,14 @@ async fn wslc_remote_available() -> Result<bool> {
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .stderr(Stdio::null())
+    .kill_on_drop(true); // don't leave wsl.exe running after a timeout
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.as_std_mut().creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
 
     match timeout(Duration::from_secs(30), cmd.status()).await {
         Ok(Ok(status)) => Ok(status.success()),
@@ -143,7 +163,8 @@ async fn run_via_wslc_remote(args: &[&str]) -> Result<String> {
         .arg("-lc")
         .arg(shell_command)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true); // don't leave wsl.exe running after a timeout
 
     #[cfg(windows)]
     {
@@ -207,6 +228,11 @@ fn new_command(args: &[&str]) -> tokio::process::Command {
         .stderr(Stdio::piped());
 
     // Prevent console window flash on Windows
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.as_std_mut().creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
 
     cmd
 }
@@ -269,7 +295,7 @@ async fn run_bounded(args: &[&str], max_bytes: usize, time_limit: Duration) -> R
             return Ok((stdout_buf, stderr_buf, true));
         }
         Err(_) => {
-            // Timeout expired â€” kill the child
+            // Timeout expired — kill the child
             let _ = child.kill().await;
             false
         }
@@ -285,7 +311,7 @@ pub async fn run_wslc(args: &[&str]) -> Result<String> {
         anyhow::bail!("wslc {} timed out", args.join(" "));
     }
 
-    // Check exit status by examining stderr â€” if stdout has content, command likely succeeded
+    // Check exit status by examining stderr — if stdout has content, command likely succeeded
     if stdout_buf.is_empty() && !stderr_buf.is_empty() {
         let stderr = String::from_utf8_lossy(&stderr_buf);
         anyhow::bail!("wslc {} failed: {}", args.join(" "), stderr.trim());

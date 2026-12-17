@@ -116,6 +116,9 @@ pub struct App {
 
     // Rendering
     pub force_full_redraw: bool,
+
+    // An exec shell is being prepared in the background (shares restored)
+    pub exec_pending: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +166,7 @@ impl App {
             splash_ticks: 0,
             loading: false,
             force_full_redraw: false,
+            exec_pending: false,
         }
     }
 
@@ -392,6 +396,13 @@ impl App {
     pub fn set_flash(&mut self, msg: String) {
         self.flash_message = Some(msg);
         self.flash_timer = 10; // ticks
+    }
+
+    /// Show what a background action is doing until its result replaces it
+    /// (or about a minute passes).
+    pub fn set_progress(&mut self, msg: String) {
+        self.flash_message = Some(msg);
+        self.flash_timer = u8::MAX; // ticks
     }
 
     pub fn tick_flash(&mut self) {
