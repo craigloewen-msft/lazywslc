@@ -113,6 +113,12 @@ pub struct App {
 
     // Loading
     pub loading: bool,
+
+    // Rendering
+    pub force_full_redraw: bool,
+
+    // An exec shell is being prepared in the background (shares restored)
+    pub exec_pending: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +165,8 @@ impl App {
             show_splash: true,
             splash_ticks: 0,
             loading: false,
+            force_full_redraw: false,
+            exec_pending: false,
         }
     }
 
@@ -390,6 +398,13 @@ impl App {
         self.flash_timer = 10; // ticks
     }
 
+    /// Show what a background action is doing until its result replaces it
+    /// (or about a minute passes).
+    pub fn set_progress(&mut self, msg: String) {
+        self.flash_message = Some(msg);
+        self.flash_timer = u8::MAX; // ticks
+    }
+
     pub fn tick_flash(&mut self) {
         if self.flash_timer > 0 {
             self.flash_timer -= 1;
@@ -405,8 +420,9 @@ impl App {
 
         match self.active_section {
             ResourceSection::Containers => {
-                if let Some(c) = self.selected_container() {
-                    if c.is_running() {
+                if let Some(is_running) = self.selected_container().map(|c| c.is_running()) {
+                    if is_running {
+                        self.action_menu_items.push(ActionMenuItem { label: "Exec Shell".into(), hotkey: 'E' });
                         self.action_menu_items.push(ActionMenuItem { label: "Stop".into(), hotkey: 'S' });
                         self.action_menu_items.push(ActionMenuItem { label: "Kill".into(), hotkey: 'K' });
                     } else {
